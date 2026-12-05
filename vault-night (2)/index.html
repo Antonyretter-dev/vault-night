@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Vault Night</title>
+<style>
+  body{margin:0;overflow:hidden;background:#0b0e14;color:#fff;font-family:system-ui,sans-serif}
+  canvas{display:block}
+  .box{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);background:#151b28ee;padding:24px 32px;border-radius:12px;text-align:center;max-width:440px}
+  input,button{font-size:18px;padding:10px 14px;border-radius:8px;border:0;margin:4px}
+  button{background:#ffb020;cursor:pointer;font-weight:700}
+  #top,#bottom,#msg{position:fixed;left:0;right:0;text-align:center;pointer-events:none;text-shadow:0 1px 3px #000}
+  #top{top:12px;font-size:20px}#bottom{bottom:16px;font-size:17px;white-space:pre-line}#msg{top:22%;font-size:26px;color:#ffb020}
+  #cross{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);font-size:22px;pointer-events:none}
+  #stam{position:fixed;left:0;right:0;bottom:76px;text-align:center;color:#7dff9b;pointer-events:none;text-shadow:0 1px 3px #000}
+  #fx{position:fixed;inset:0;pointer-events:none}
+  .hide{display:none}
+</style>
+</head>
+<body>
+<div id="fx"></div><div id="top"></div><div id="msg"></div><div id="cross">+</div><div id="stam"></div><div id="bottom"></div>
+<div class="box" id="menu">
+  <h1>VAULT NIGHT</h1>
+  <p id="status">Type the same room code as your friend.</p>
+  <input id="code" placeholder="Room code" maxlength="8"><button id="join">Join</button>
+  <p><b>Defender:</b> set traps, then hunt. <b>Thief:</b> grab the gem and get back to the green exit.</p>
+  <p>The thief can hold Shift to sprint.</p>
+  <p>WASD move, Space jump, mouse look. Click the game to lock the mouse.</p>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+const camera = new THREE.PerspectiveCamera(80, innerWidth / innerHeight, 0.05, 200);
+camera.rotation.order = 'YXZ';
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+document.body.prepend(renderer.domElement);
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+scene.add(new THREE.HemisphereLight(0xdff2ff, 0x55604a, 1.05));
+const sun = new THREE.DirectionalLight(0xffffff, 0.5); sun.position.set(10, 30, 15); scene.add(sun);
+
+const mat = (c, o) => new THREE.MeshLambertMaterial({ color: c, transparent: o !== undefined, opacity: o === undefined ? 1 : o });
+function box(w, h, d, c, x, y, z, parent = scene, o) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(c, o)); m.position.set(x, y, z); parent.add(m); return m;
+}
+// ---------- Textures ----------
+// Draws a texture in code. kind: 'wall' (stone blocks), 'floor' (slabs), 'crate' (planks)
+function drawTexture(kind) {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d');
+  g.fillStyle = '#15151a'; g.fillRect(0, 0, 256, 256);
+  const rows = kind === 'wall' ? 4 : kind === 'floor' ? 2 : 4;
+  const cols = kind === 'crate' ? 1 : 2;
+  const h = 256 / rows, w = 256 / cols;
+  const base = { wall: [215, 14, 44], floor: [225, 12, 30], crate: [28, 48, 36] }[kind];
+  for (let r = 0; r < rows; r++) {
+    const shift = kind === 'wall' && r % 2 ? w / 2 : 0;
+    for (let i = -1; i < cols; i++) {
+      const x = i * w + shift, y = r * h;
+      const n = ((r * 7 + (i + cols) % cols * 13) % 5) * 2.5;
+      g.fillStyle = `hsl(${base[0]},${base[1]}%,${base[2] + n - 5}%)`; g.fillRect(x + 3, y + 3, w - 6, h - 6);
+      g.fillStyle = 'rgba(255,255,255,0.18)'; g.fillRect(x + 3, y + 3, w - 6, 5);
+      g.fillStyle = 'rgba(0,0,0,0.28)'; g.fillRect(x + 3, y + h - 10, w - 6, 7);
+    }
+  }
+  // grain and cracks
+  for (let k = 0; k < 70; k++) {
+    const x = Math.random() * 256, y = Math.random() * 256;
+    g.strokeStyle = 'rgba(0,0,0,0.22)'; g.lineWidth = 1 + Math.random() * 2;
+    g.beginPath(); g.moveTo(x, y);
+    if (kind === 'crate') g.quadraticCurveTo(x + 25, y + Math.random() * 8 - 4, x + 50, y);
+    else { g.lineTo(x + Math.random() * 16 - 8, y + Math.random() * 12); g.lineTo(x + Math.random() * 24 - 12, y + Math.random() * 22); }
+    g.stroke();
+  }
+  return c;
+}
+const textures = {};
+['wall', 'floor', 'crate'].forEach(kind => {
+  const list = textures[kind] = { image: drawTexture(kind), used: [] };
+  const img = new Image();
+  // if wall.png / floor.png / crate.png exists, it replaces the drawn one
+  img.onload = () => { list.image = img; list.used.forEach(t => { t.image = img; t.needsUpdate = true; }); };
+  img.src = kind + '.png';
+});
+function tiled(kind, u, v) {
+  const t = new THREE.Texture(textures[kind].image);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(u, v); t.needsUpdate = true;
+  textures[kind].used.push(t);
+  return new THREE.MeshLambertMaterial({ map: t });
+}
+// one material per face so the texture never stretches (size = world units per tile)
+function texturedBox(w, h, d, kind, size, x, y, z) {
+  const faces = [[d, h], [d, h], [w, d], [w, d], [w, h], [w, h]].map(([a, b]) => tiled(kind, a / size, b / size));
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), faces); m.position.set(x, y, z); scene.add(m); return m;
+}
+texturedBox(66, 0.2, 90, 'floor', 4, 0, -0.1, 0);
+
+let ws, role, walls = [], phase = 'wait', gemPos, gemMesh, built = false, state = {}, tool = 'laser', cost = {};
+const me = { x: 0, y: 0, z: 0, vy: 0, yaw: 0, pitch: 0 };
+const keys = {};
+let stamina = 100, tired = false;
+
+const enemy = new THREE.Group();
+const bodyMat = mat(0xff5050);
+const body = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 1.5, 16), bodyMat); body.position.y = 0.75; enemy.add(body);
+const head = new THREE.Mesh(new THREE.SphereGeometry(0.32, 16, 12), bodyMat); head.position.y = 1.75; enemy.add(head);
+box(0.5, 0.12, 0.1, 0x111111, 0, 1.8, -0.3, enemy);
+enemy.visible = false; scene.add(enemy);
+const devices = new THREE.Group(), smokes = new THREE.Group(); scene.add(devices, smokes);
+let deviceKey = '', smokeKey = '';
+
+function clearGroup(g) { while (g.children.length) g.remove(g.children[0]); }
+function makeDevice(d) {
+  const g = new THREE.Group(); g.position.set(d.x, 0, d.z); g.rotation.y = d.yaw;
+  if (d.kind === 'laser') {
+    box(6, 0.07, 0.07, 0xff2030, 0, 0.9, 0, g);
+    box(0.2, 1.1, 0.2, 0x888888, -3, 0.55, 0, g); box(0.2, 1.1, 0.2, 0x888888, 3, 0.55, 0, g);
+  } else {
+    const camKind = d.kind === 'camera';
+    box(0.15, camKind ? 3 : 1.2, 0.15, 0x777777, 0, camKind ? 1.5 : 0.6, 0, g);
+    box(0.6, 0.45, 0.8, camKind ? 0x40a0ff : 0xff8020, 0, camKind ? 3 : 1.4, 0, g);
+    // floor wedge shows what it can see
+    const range = camKind ? 16 : 12, half = Math.acos(0.76);
+    const fan = new THREE.Mesh(new THREE.CircleGeometry(range, 20, Math.PI / 2 - half, half * 2),
+      new THREE.MeshBasicMaterial({ color: d.active ? 0xff2030 : (camKind ? 0x40a0ff : 0xff8020), transparent: true, opacity: d.active ? 0.3 : 0.1, side: THREE.DoubleSide, depthWrite: false }));
+    fan.rotation.x = -Math.PI / 2; fan.position.y = 0.04; g.add(fan);
+  }
+  return g;
+}
+
+function buildMap(m) {
+  if (!built) {
+    m.walls.forEach(([x, z, w, d, h]) => texturedBox(w, h, d, h < 6 ? 'crate' : 'wall', h < 6 ? 2 : 3, x, h / 2, z));
+    const exit = new THREE.Mesh(new THREE.CylinderGeometry(m.exit.r, m.exit.r, 0.05, 32), mat(0x30e070, 0.45));
+    exit.position.set(m.exit.x, 0.05, m.exit.z); scene.add(exit);
+    box(1.4, 1, 1.4, 0xd0d4e0, m.gem.x, 0.5, m.gem.z);
+    gemMesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.5), mat(0x40f0ff)); gemMesh.position.set(m.gem.x, 1.7, m.gem.z); scene.add(gemMesh);
+    built = true;
+  }
+}
+
+// Bushes are walk-through, so players can lurk in them. [x, z]
+const BUSHES = [[-30,41],[30,41],[-12,33],[12,33],[-30,26],[30,26],[-13,14],[13,14],[-30,6],[30,6],[-4,-6],[5,6],
+  [-30,-14],[30,-14],[-15,-25],[15,-25],[-30,-31],[30,-31],[-12,-42],[12,-42]];
+const leafGeo = new THREE.SphereGeometry(1, 8, 6);
+const leafMats = [0x2f7d32, 0x3e9b3a, 0x57ad42].map(c => mat(c));
+function addBush(x, z) {
+  [[0,0.7,0,1], [0.8,0.5,0.3,0.75], [-0.75,0.5,-0.2,0.8], [0.15,0.45,-0.8,0.7], [-0.2,0.45,0.8,0.7], [0.1,1.3,0.1,0.65]]
+    .forEach(([dx, y, dz, s], i) => {
+      const leaf = new THREE.Mesh(leafGeo, leafMats[i % 3]); leaf.position.set(x + dx, y, z + dz); leaf.scale.setScalar(s); scene.add(leaf);
+    });
+}
+BUSHES.forEach(([x, z]) => addBush(x, z));
+
+let msgTimer;
+function say(text, ms = 3000) { $('msg').textContent = text; clearTimeout(msgTimer); msgTimer = setTimeout(() => $('msg').textContent = '', ms); }
+function flash(c) { $('fx').style.background = c; setTimeout(() => $('fx').style.background = '', 120); }
+const tx = m => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
+
+$('join').onclick = () => {
+  if (ws) ws.close();
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  const mine = ws;
+  $('status').textContent = 'Connecting...';
+  ws.onopen = () => tx({ t: 'join', code: $('code').value });
+  ws.onclose = () => { if (ws !== mine) return; phase = 'wait'; $('menu').classList.remove('hide'); $('status').textContent = 'Disconnected. Press Join to try again.'; };
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.t === 'wait') { phase = 'wait'; $('menu').classList.remove('hide'); $('status').textContent = (m.left ? 'Your friend left. ' : '') + 'Waiting for a friend in room ' + m.code; }
+    if (m.t === 'full') $('status').textContent = 'That room is full. Try another code.';
+    if (m.t === 'start') {
+      buildMap(m); role = m.role; cost = m.cost; walls = m.walls; state = {};
+      stamina = 100; tired = false;
+      Object.assign(me, { x: m.x, y: 0, z: m.z, vy: 0, yaw: m.yaw, pitch: 0 });
+      bodyMat.color.set(role === 'thief' ? 0x4080ff : 0xff5050);
+      $('menu').classList.add('hide');
+      say(role === 'thief' ? 'You are the THIEF. Wait while traps are set...' : 'You are the DEFENDER. Set your traps!', 5000);
+    }
+    if (m.t === 'state') { state = m; phase = m.phase; update(); }
+    if (m.t === 'msg') say(m.text);
+    if (m.t === 'hurt') flash('#ff000055');
+    if (m.t === 'hitmark') flash('#ffffff33');
+    if (m.t === 'over') { phase = 'over'; say((m.won ? 'YOU WIN! ' : 'You lose. ') + m.why + '. Roles swap next round.', 7500); }
+    if (m.t === 'tracer') {
+      const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(m.a[0], m.a[1] - 0.2, m.a[2]), new THREE.Vector3(...m.b)]), new THREE.LineBasicMaterial({ color: 0xffee88 }));
+      scene.add(line); setTimeout(() => { scene.remove(line); line.geometry.dispose(); }, 90);
+    }
+  };
+};
+
+function update() {
+  const s = state;
+  const dk = JSON.stringify(s.devices);
+  if (dk !== deviceKey) { deviceKey = dk; clearGroup(devices); s.devices.forEach(d => devices.add(makeDevice(d))); }
+  const sk = JSON.stringify(s.smokes);
+  if (sk !== smokeKey) {
+    smokeKey = sk; clearGroup(smokes);
+    s.smokes.forEach(p => { const m = new THREE.Mesh(new THREE.SphereGeometry(3.2, 20, 14), new THREE.MeshLambertMaterial({ color: 0xbbbbbb, transparent: true, opacity: 0.93, side: THREE.DoubleSide })); m.position.set(p.x, 1.2, p.z); smokes.add(m); });
+  }
+  enemy.visible = !!s.enemy;
+  if (s.enemy) { enemy.position.set(s.enemy.x, s.enemy.y, s.enemy.z); enemy.rotation.y = s.enemy.yaw; enemy.scale.setScalar(s.enemy.small ? 0.35 : 1); bodyMat.emissive.set(s.enemy.marked ? 0x882200 : 0); }
+  if (gemMesh) gemMesh.visible = !s.gem;
+  $('top').textContent = (role === 'thief' ? 'THIEF' : 'DEFENDER') + '  |  ' + s.phase.toUpperCase() + ' ' + s.time + 's  |  Thief HP ' + s.hp + (s.gem ? '  |  GEM TAKEN' : '');
+  const cd = k => s.cd[k] > 0 ? Math.ceil(s.cd[k]) + 's' : 'ready';
+  let b;
+  if (role === 'defender') b = s.phase === 'setup'
+    ? 'Money ' + s.money + '   Selected: ' + tool.toUpperCase() + '\n1 Laser (' + cost.laser + ')   2 Camera (' + cost.camera + ')   3 Turret (' + cost.turret + ')   Click or E: place in front of you   Enter: start heist'
+    : 'Click: shoot   Ammo ' + (s.ammo || 'reloading');
+  else b = s.phase === 'setup' ? 'The defender is setting up...'
+    : '1 Smoke (' + cd('smoke') + ')   2 Invisible (' + cd('invis') + ')   3 Shrink (' + cd('shrink') + ')' + (s.marked ? '\nYOU HAVE BEEN SPOTTED' : '') + (s.invis > 0 ? '\nINVISIBLE' : '');
+  $('bottom').textContent = b;
+  $('fx').style.boxShadow = s.invis > 0 ? 'inset 0 0 120px #60c0ff' : '';
+}
+
+function place() { tx({ t: 'place', kind: tool, x: me.x - Math.sin(me.yaw) * 3, z: me.z - Math.cos(me.yaw) * 3, yaw: me.yaw }); }
+const locked = () => document.pointerLockElement === renderer.domElement;
+renderer.domElement.addEventListener('mousedown', () => {
+  if (!locked()) return renderer.domElement.requestPointerLock();
+  if (role === 'defender') phase === 'setup' ? place() : tx({ t: 'shoot' });
+});
+addEventListener('mousemove', e => { if (!locked()) return; me.yaw -= e.movementX * 0.0023; me.pitch = Math.max(-1.5, Math.min(1.5, me.pitch - e.movementY * 0.0023)); });
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT') return;
+  keys[e.code] = true;
+  if (e.code === 'Space') e.preventDefault();
+  if (e.repeat) return;
+  const n = ['Digit1', 'Digit2', 'Digit3'].indexOf(e.code);
+  if (n >= 0) {
+    if (role === 'defender') { tool = ['laser', 'camera', 'turret'][n]; if (state.devices) update(); }
+    else tx({ t: 'ability', kind: ['smoke', 'invis', 'shrink'][n] });
+  }
+  if (e.code === 'KeyE' && role === 'defender') place();
+  if (e.code === 'Enter' && role === 'defender') tx({ t: 'ready' });
+});
+addEventListener('keyup', e => keys[e.code] = false);
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+
+const blocked = (x, z, y) => walls.some(([wx, wz, w, d, h]) => y < h - 0.1 && Math.abs(x - wx) < w / 2 + 0.4 && Math.abs(z - wz) < d / 2 + 0.4);
+function floorAt(x, z, y) { let f = 0; walls.forEach(([wx, wz, w, d, h]) => { if (y >= h - 0.15 && Math.abs(x - wx) < w / 2 + 0.4 && Math.abs(z - wz) < d / 2 + 0.4) f = Math.max(f, h); }); return f; }
+
+let last = performance.now(), sent = 0;
+function loop(now) {
+  requestAnimationFrame(loop);
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const small = state.shrink > 0;
+  if (phase !== 'wait' && phase !== 'over' && !(role === 'thief' && phase === 'setup')) {
+    const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0), r = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+    const sprint = role === 'thief' && (keys.ShiftLeft || keys.ShiftRight) && (f || r) && !tired;
+    stamina = Math.max(0, Math.min(100, stamina + (sprint ? -30 : 18) * dt));
+    if (stamina === 0) tired = true;
+    if (stamina > 30) tired = false;
+    const len = Math.hypot(f, r) || 1, speed = (role === 'thief' ? (state.gem ? 7 : 8) * (sprint ? 1.5 : 1) : 7.5) * dt / len;
+    const dx = (-Math.sin(me.yaw) * f + Math.cos(me.yaw) * r) * speed, dz = (-Math.cos(me.yaw) * f - Math.sin(me.yaw) * r) * speed;
+    if (!blocked(me.x + dx, me.z, me.y)) me.x += dx;
+    if (!blocked(me.x, me.z + dz, me.y)) me.z += dz;
+    const floor = floorAt(me.x, me.z, me.y);
+    if (keys.Space && me.y <= floor + 0.01) me.vy = 8;
+    me.vy -= 22 * dt; me.y += me.vy * dt;
+    if (me.y <= floor) { me.y = floor; me.vy = 0; }
+    if (now - sent > 50) { sent = now; tx({ t: 'move', x: me.x, y: me.y, z: me.z, yaw: me.yaw, pitch: me.pitch }); }
+  }
+  camera.position.set(me.x, me.y + (small ? 0.5 : 1.6), me.z);
+  camera.rotation.set(me.pitch, me.yaw, 0);
+  $('stam').textContent = role === 'thief' && phase === 'heist' ? 'Sprint (Shift) ' + '|'.repeat(Math.ceil(stamina / 5)) + (tired ? '  catching breath' : '') : '';
+  if (gemMesh) gemMesh.rotation.y += dt * 2;
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
